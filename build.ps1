@@ -1,3 +1,7 @@
+param(
+    [string]$Output = "rt_fixer.exe"
+)
+
 $ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -24,7 +28,7 @@ $Flags = @(
     "-Ithird_party/ViGEmClient/src",
     "src/rt_fixer.cpp",
     "third_party/ViGEmClient/src/ViGEmClient.cpp",
-    "-o", "rt_fixer.exe",
+    "-o", $Output,
     "-lsetupapi",
     "-lwinmm",
     "-lshell32",
@@ -38,4 +42,4 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-Write-Host "Build succeeded: $(Resolve-Path .\rt_fixer.exe)"
+Write-Host "Build succeeded: $(Resolve-Path $Output)"

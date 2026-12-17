@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cwchar>
 #include <cwctype>
 #include <mutex>
@@ -29,14 +31,39 @@ namespace {
 constexpr wchar_t kMutexName[] = L"Local\\Xbox1708_RT_Fixer_Mutex";
 constexpr wchar_t kWindowClassName[] = L"Xbox1708_RT_Fixer_TrayWnd";
 constexpr wchar_t kIniFileName[] = L"rt_fixer.ini";
-constexpr wchar_t kIniSection[] = L"Trigger";
+constexpr wchar_t kLogFileName[] = L"rt_fixer.log";
+constexpr wchar_t kLogOldFileName[] = L"rt_fixer.log.old";
+
+constexpr wchar_t kIniSectionTrigger[] = L"Trigger";
 constexpr wchar_t kIniKeyRt[] = L"rt_threshold";
 constexpr wchar_t kIniKeyLt[] = L"lt_threshold";
+
+constexpr wchar_t kIniSectionAdvanced[] = L"Advanced";
+constexpr wchar_t kIniKeyPollMs[] = L"poll_interval_ms";
+constexpr wchar_t kIniKeyRumbleEnabled[] = L"rumble_enabled";
+constexpr wchar_t kIniKeyRumbleIntervalMs[] = L"rumble_min_interval_ms";
+constexpr wchar_t kIniKeyLogEnabled[] = L"log_enabled";
 
 constexpr double kMinThreshold = 0.30;
 constexpr double kMaxThreshold = 1.00;
 constexpr double kDefaultRtThreshold = 0.85;
 constexpr double kDefaultLtThreshold = 1.00;
+
+constexpr int kMinPollMs = 1;
+constexpr int kMaxPollMs = 16;
+constexpr int kDefaultPollMs = 4;
+
+constexpr int kMinRumbleIntervalMs = 0;
+constexpr int kMaxRumbleIntervalMs = 200;
+constexpr int kDefaultRumbleIntervalMs = 30;
+constexpr DWORD kStopRumbleMaxDelayMs = 10;
+
+constexpr ULONGLONG kSlowCallThresholdMs = 50;
+constexpr ULONGLONG kSlowLogCooldownMs = 2000;
+constexpr ULONGLONG kRumbleStatsIntervalMs = 60000;
+constexpr ULONGLONG kMaxLogFileBytes = 1024ULL * 1024ULL;
+constexpr DWORD kShutdownRumbleWaitMs = 1500;
+constexpr DWORD kVirtSlotWaitMaxMs = 4000;
 
 constexpr UINT kTrayIconId = 1;
 constexpr UINT WM_APP_TRAY = WM_APP + 1;
@@ -47,8 +74,11 @@ enum MenuCommandId : UINT {
     IDM_PRESET_BASE = 1100,
     IDM_NUDGE_PLUS = 1201,
     IDM_NUDGE_MINUS = 1202,
+    IDM_TOGGLE_RUMBLE = 1251,
+    IDM_RESET_CONN = 1252,
     IDM_EDIT_INI = 1301,
-    IDM_RELOAD_INI = 1302,
+    IDM_VIEW_LOG = 1302,
+    IDM_RELOAD_INI = 1303,
     IDM_EXIT = 1401,
 };
 
@@ -99,15 +129,20 @@ struct XInputApi {
     HMODULE module = nullptr;
     PFN_XInputGetState getState = nullptr;
     PFN_XInputSetState setState = nullptr;
+    const char* loadedDllName = "";
 
     bool Load() {
-        static const wchar_t* const kDllNames[] = {
-            L"xinput1_4.dll",
-            L"xinput1_3.dll",
-            L"xinput9_1_0.dll",
+        struct DllEntry {
+            const wchar_t* wide;
+            const char* narrow;
         };
-        for (const wchar_t* dll : kDllNames) {
-            HMODULE mod = LoadLibraryW(dll);
+        static const DllEntry kDllNames[] = {
+            {L"xinput1_4.dll", "xinput1_4.dll"},
+            {L"xinput1_3.dll", "xinput1_3.dll"},
+            {L"xinput9_1_0.dll", "xinput9_1_0.dll"},
+        };
+        for (const DllEntry& dll : kDllNames) {
+            HMODULE mod = LoadLibraryW(dll.wide);
             if (!mod) {
                 continue;
             }
@@ -119,6 +154,7 @@ struct XInputApi {
                 module = mod;
                 getState = fnGet;
                 setState = fnSet;
+                loadedDllName = dll.narrow;
                 return true;
             }
             FreeLibrary(mod);
@@ -133,12 +169,22 @@ struct XInputApi {
         }
         getState = nullptr;
         setState = nullptr;
+        loadedDllName = "";
     }
 };
 
 // -----------------------------------------------------------------------------
-// Trigger Scaling & Config Helpers
+// Config Struct & Helpers
 // -----------------------------------------------------------------------------
+struct AppConfig {
+    double rtThreshold = kDefaultRtThreshold;
+    double ltThreshold = kDefaultLtThreshold;
+    int pollIntervalMs = kDefaultPollMs;
+    bool rumbleEnabled = true;
+    int rumbleMinIntervalMs = kDefaultRumbleIntervalMs;
+    bool logEnabled = true;
+};
+
 int ThresholdToCeiling(double threshold) {
     return std::clamp(static_cast<int>(std::lround(threshold * 255.0)), 76, 255);
 }
@@ -186,6 +232,31 @@ bool ParseThresholdStrict(const wchar_t* text, double& outValue) {
     return true;
 }
 
+bool ParseIntStrict(const wchar_t* text, int& outValue) {
+    if (!text || *text == L'\0') {
+        return false;
+    }
+    while (*text && std::iswspace(*text)) {
+        ++text;
+    }
+    if (*text == L'\0') {
+        return false;
+    }
+    wchar_t* endPtr = nullptr;
+    long parsed = std::wcstol(text, &endPtr, 10);
+    if (endPtr == text) {
+        return false;
+    }
+    while (*endPtr && std::iswspace(*endPtr)) {
+        ++endPtr;
+    }
+    if (*endPtr != L'\0') {
+        return false;
+    }
+    outValue = static_cast<int>(parsed);
+    return true;
+}
+
 std::wstring FormatThreshold(double value) {
     wchar_t buf[32] = {};
     std::swprintf(buf, ARRAYSIZE(buf), L"%.2f", value);
@@ -217,12 +288,22 @@ bool FileExists(const std::wstring& path) {
     return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
 }
 
-bool WriteDefaultIniFile(const std::wstring& iniPath, double rtThreshold, double ltThreshold) {
+bool WriteDefaultIniFile(const std::wstring& iniPath, const AppConfig& cfg) {
     std::wstring content =
         L"[Trigger]\r\n"
         L"; 取值范围 0.30 ~ 1.00，例如 0.85 表示物理按到 0.85 即线性补满到 1.00\r\n"
-        L"rt_threshold=" + FormatThreshold(rtThreshold) + L"\r\n"
-        L"lt_threshold=" + FormatThreshold(ltThreshold) + L"\r\n";
+        L"rt_threshold=" + FormatThreshold(cfg.rtThreshold) + L"\r\n"
+        L"lt_threshold=" + FormatThreshold(cfg.ltThreshold) + L"\r\n"
+        L"\r\n"
+        L"[Advanced]\r\n"
+        L"; 轮询间隔 (ms)，范围 1 ~ 16。经典蓝牙 Xbox 1708 原生约 125Hz (8ms)，默认 4ms (250Hz) 更稳；有线可设 1\r\n"
+        L"poll_interval_ms=" + std::to_wstring(cfg.pollIntervalMs) + L"\r\n"
+        L"; 是否开启震动透传 (1=开启, 0=关闭，排查断连时可临时关闭)\r\n"
+        L"rumble_enabled=" + std::wstring(cfg.rumbleEnabled ? L"1" : L"0") + L"\r\n"
+        L"; 震动发送最小间隔 (ms)，范围 0 ~ 200。默认 30ms，避免高频震动把 Xbox 1708 蓝牙打死\r\n"
+        L"rumble_min_interval_ms=" + std::to_wstring(cfg.rumbleMinIntervalMs) + L"\r\n"
+        L"; 是否记录诊断日志到同目录 rt_fixer.log (1=开启, 0=关闭，上限 1MB 自动轮转)\r\n"
+        L"log_enabled=" + std::wstring(cfg.logEnabled ? L"1" : L"0") + L"\r\n";
 
     HANDLE hFile = CreateFileW(
         iniPath.c_str(),
@@ -255,42 +336,175 @@ bool WriteDefaultIniFile(const std::wstring& iniPath, double rtThreshold, double
     return ok != FALSE;
 }
 
-bool SaveIniThresholds(const std::wstring& iniPath, double rtThreshold, double ltThreshold) {
+bool SaveIniThresholds(const std::wstring& iniPath, const AppConfig& cfg) {
     if (!FileExists(iniPath)) {
-        return WriteDefaultIniFile(iniPath, rtThreshold, ltThreshold);
+        return WriteDefaultIniFile(iniPath, cfg);
     }
-    std::wstring rtStr = FormatThreshold(rtThreshold);
-    std::wstring ltStr = FormatThreshold(ltThreshold);
-    BOOL okRt = WritePrivateProfileStringW(kIniSection, kIniKeyRt, rtStr.c_str(), iniPath.c_str());
-    BOOL okLt = WritePrivateProfileStringW(kIniSection, kIniKeyLt, ltStr.c_str(), iniPath.c_str());
+    std::wstring rtStr = FormatThreshold(cfg.rtThreshold);
+    std::wstring ltStr = FormatThreshold(cfg.ltThreshold);
+    BOOL okRt = WritePrivateProfileStringW(kIniSectionTrigger, kIniKeyRt, rtStr.c_str(), iniPath.c_str());
+    BOOL okLt = WritePrivateProfileStringW(kIniSectionTrigger, kIniKeyLt, ltStr.c_str(), iniPath.c_str());
     return (okRt != FALSE) && (okLt != FALSE);
 }
 
-void LoadOrCreateIni(const std::wstring& iniPath, double& rtThreshold, double& ltThreshold) {
+bool SaveIniRumbleEnabled(const std::wstring& iniPath, const AppConfig& cfg) {
     if (!FileExists(iniPath)) {
-        rtThreshold = kDefaultRtThreshold;
-        ltThreshold = kDefaultLtThreshold;
-        WriteDefaultIniFile(iniPath, rtThreshold, ltThreshold);
+        return WriteDefaultIniFile(iniPath, cfg);
+    }
+    return WritePrivateProfileStringW(
+               kIniSectionAdvanced,
+               kIniKeyRumbleEnabled,
+               cfg.rumbleEnabled ? L"1" : L"0",
+               iniPath.c_str()) != FALSE;
+}
+
+void LoadOrCreateIni(const std::wstring& iniPath, AppConfig& cfg) {
+    cfg = AppConfig{};
+    if (!FileExists(iniPath)) {
+        WriteDefaultIniFile(iniPath, cfg);
         return;
     }
 
     wchar_t buf[64] = {};
-    double parsed = 0.0;
+    double parsedDouble = 0.0;
+    int parsedInt = 0;
 
-    if (GetPrivateProfileStringW(kIniSection, kIniKeyRt, L"", buf, ARRAYSIZE(buf), iniPath.c_str()) > 0 &&
-        ParseThresholdStrict(buf, parsed)) {
-        rtThreshold = parsed;
-    } else {
-        rtThreshold = kDefaultRtThreshold;
+    if (GetPrivateProfileStringW(kIniSectionTrigger, kIniKeyRt, L"", buf, ARRAYSIZE(buf), iniPath.c_str()) > 0 &&
+        ParseThresholdStrict(buf, parsedDouble)) {
+        cfg.rtThreshold = parsedDouble;
     }
-
-    if (GetPrivateProfileStringW(kIniSection, kIniKeyLt, L"", buf, ARRAYSIZE(buf), iniPath.c_str()) > 0 &&
-        ParseThresholdStrict(buf, parsed)) {
-        ltThreshold = parsed;
-    } else {
-        ltThreshold = kDefaultLtThreshold;
+    if (GetPrivateProfileStringW(kIniSectionTrigger, kIniKeyLt, L"", buf, ARRAYSIZE(buf), iniPath.c_str()) > 0 &&
+        ParseThresholdStrict(buf, parsedDouble)) {
+        cfg.ltThreshold = parsedDouble;
+    }
+    if (GetPrivateProfileStringW(kIniSectionAdvanced, kIniKeyPollMs, L"", buf, ARRAYSIZE(buf), iniPath.c_str()) > 0 &&
+        ParseIntStrict(buf, parsedInt)) {
+        cfg.pollIntervalMs = std::clamp(parsedInt, kMinPollMs, kMaxPollMs);
+    }
+    if (GetPrivateProfileStringW(kIniSectionAdvanced, kIniKeyRumbleEnabled, L"", buf, ARRAYSIZE(buf), iniPath.c_str()) > 0 &&
+        ParseIntStrict(buf, parsedInt)) {
+        cfg.rumbleEnabled = (parsedInt != 0);
+    }
+    if (GetPrivateProfileStringW(kIniSectionAdvanced, kIniKeyRumbleIntervalMs, L"", buf, ARRAYSIZE(buf), iniPath.c_str()) > 0 &&
+        ParseIntStrict(buf, parsedInt)) {
+        cfg.rumbleMinIntervalMs = std::clamp(parsedInt, kMinRumbleIntervalMs, kMaxRumbleIntervalMs);
+    }
+    if (GetPrivateProfileStringW(kIniSectionAdvanced, kIniKeyLogEnabled, L"", buf, ARRAYSIZE(buf), iniPath.c_str()) > 0 &&
+        ParseIntStrict(buf, parsedInt)) {
+        cfg.logEnabled = (parsedInt != 0);
     }
 }
+
+// -----------------------------------------------------------------------------
+// Asynchronous Rumble Controller (Deduplication + Throttling + Stop Priority)
+// -----------------------------------------------------------------------------
+struct RumbleStats {
+    std::atomic<uint64_t> received{0};
+    std::atomic<uint64_t> sent{0};
+    std::atomic<uint64_t> coalesced{0};
+    std::atomic<uint64_t> deduped{0};
+    std::atomic<uint64_t> errors{0};
+    std::atomic<uint64_t> maxCallMs{0};
+
+    void Reset() {
+        received.store(0, std::memory_order_relaxed);
+        sent.store(0, std::memory_order_relaxed);
+        coalesced.store(0, std::memory_order_relaxed);
+        deduped.store(0, std::memory_order_relaxed);
+        errors.store(0, std::memory_order_relaxed);
+        maxCallMs.store(0, std::memory_order_relaxed);
+    }
+
+    void RecordMaxMs(uint64_t ms) {
+        uint64_t cur = maxCallMs.load(std::memory_order_relaxed);
+        while (ms > cur && !maxCallMs.compare_exchange_weak(cur, ms, std::memory_order_relaxed)) {
+        }
+    }
+};
+
+struct RumbleController {
+    std::mutex mtx;
+    HANDLE wakeEvent = nullptr;
+    uintptr_t activeSession = 0;
+    int activeSlot = -1;
+    bool hasPending = false;
+    uint16_t pendingPacked = 0;
+    bool hasLastSent = false;
+    uint16_t lastSentPacked = 0;
+    ULONGLONG lastSendTick = 0;
+    int pendingShutdownStopSlot = -1;
+    RumbleStats stats;
+
+    void BeginSession(uintptr_t sessionId, int slot) {
+        std::lock_guard<std::mutex> lock(mtx);
+        activeSession = sessionId;
+        activeSlot = slot;
+        hasPending = false;
+        pendingPacked = 0;
+        hasLastSent = false;
+        lastSentPacked = 0;
+        lastSendTick = 0;
+        pendingShutdownStopSlot = -1;
+        stats.Reset();
+    }
+
+    void RequestFinalStop(bool onlyIfVibrating) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (activeSession == 0 || activeSlot < 0) {
+            return;
+        }
+        if (onlyIfVibrating && (!hasLastSent || lastSentPacked == 0)) {
+            return;
+        }
+        pendingShutdownStopSlot = activeSlot;
+        pendingPacked = 0;
+        hasPending = true;
+        if (wakeEvent) {
+            SetEvent(wakeEvent);
+        }
+    }
+
+    void EndSession() {
+        std::lock_guard<std::mutex> lock(mtx);
+        activeSession = 0;
+        activeSlot = -1;
+        hasPending = false;
+        pendingPacked = 0;
+        if (wakeEvent) {
+            SetEvent(wakeEvent);
+        }
+    }
+
+    void Enqueue(uintptr_t sessionId, UCHAR largeMotor, UCHAR smallMotor, bool forceStop = false) {
+        uint16_t packed = static_cast<uint16_t>((static_cast<uint16_t>(largeMotor) << 8) | smallMotor);
+        std::lock_guard<std::mutex> lock(mtx);
+        if (activeSession == 0 || activeSlot < 0) {
+            return;
+        }
+        if (sessionId != 0 && activeSession != sessionId) {
+            return;
+        }
+        if (!forceStop) {
+            stats.received.fetch_add(1, std::memory_order_relaxed);
+            if (!hasPending && hasLastSent && lastSentPacked == packed) {
+                stats.deduped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (hasPending && pendingPacked == packed) {
+                stats.deduped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            if (hasPending) {
+                stats.coalesced.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        pendingPacked = packed;
+        hasPending = true;
+        if (wakeEvent) {
+            SetEvent(wakeEvent);
+        }
+    }
+};
 
 // -----------------------------------------------------------------------------
 // Global Application State
@@ -304,24 +518,41 @@ enum class WorkerState : int {
 struct AppContext {
     XInputApi xinput;
     std::wstring iniPath;
+    std::wstring logPath;
+    std::wstring logOldPath;
 
-    // UI-thread canonical thresholds (protected by configMutex for safety)
+    std::mutex logMutex;
+    std::atomic<bool> logEnabled{true};
+
     std::mutex configMutex;
-    double rtThreshold = kDefaultRtThreshold;
-    double ltThreshold = kDefaultLtThreshold;
+    AppConfig config;
 
-    // Lock-free atomics consumed by 1000Hz worker & notification callback
+    // Lock-free atomics consumed by worker & rumble threads
     std::atomic<int> rtCeiling{ThresholdToCeiling(kDefaultRtThreshold)};
     std::atomic<int> ltCeiling{ThresholdToCeiling(kDefaultLtThreshold)};
+    std::atomic<int> pollIntervalMs{kDefaultPollMs};
+    std::atomic<bool> rumbleEnabled{true};
+    std::atomic<int> rumbleMinIntervalMs{kDefaultRumbleIntervalMs};
     std::atomic<uint64_t> configGen{1};
 
     // Lifecycle & status atomics
     std::atomic<bool> running{true};
-    std::atomic<int> activePhysSlot{-1};  // Valid only while rumble forwarding is active
-    std::atomic<int> displayPhysSlot{-1}; // Physical slot shown in UI
+    std::atomic<uintptr_t> nextSessionId{1};
+    std::atomic<int> displayPhysSlot{-1};
+    std::atomic<int> displayVirtSlot{-1};
     std::atomic<WorkerState> workerState{WorkerState::WaitingController};
 
+    // Slow-call log cooldowns (ms from GetTickCount64)
+    std::atomic<ULONGLONG> lastSlowGetLogTick{0};
+    std::atomic<ULONGLONG> lastSlowSetLogTick{0};
+    std::atomic<ULONGLONG> lastSlowUpdLogTick{0};
+
+    RumbleController rumble;
     HANDLE stopEvent = nullptr;
+    HANDLE resetEvent = nullptr;
+    HANDLE rumbleThreadHandle = nullptr;
+    bool rumbleThreadTimedOut = false;
+
     HWND hwnd = nullptr;
     UINT taskbarCreatedMsg = 0;
     NOTIFYICONDATAW nid = {};
@@ -333,37 +564,129 @@ struct AppContext {
 
 AppContext g_app;
 
-void ApplyThresholds(double rtThreshold, double ltThreshold, bool persistToIni) {
-    rtThreshold = ClampAndRoundThreshold(rtThreshold);
-    ltThreshold = ClampAndRoundThreshold(ltThreshold);
-
-    {
-        std::lock_guard<std::mutex> lock(g_app.configMutex);
-        g_app.rtThreshold = rtThreshold;
-        g_app.ltThreshold = ltThreshold;
+// -----------------------------------------------------------------------------
+// Lightweight UTF-8 File Logger (1 MB rotation, throttled hot-path warnings)
+// -----------------------------------------------------------------------------
+void LogLine(const char* level, const char* fmt, ...) {
+    if (!g_app.logEnabled.load(std::memory_order_relaxed) || g_app.logPath.empty()) {
+        return;
     }
 
-    g_app.rtCeiling.store(ThresholdToCeiling(rtThreshold), std::memory_order_relaxed);
-    g_app.ltCeiling.store(ThresholdToCeiling(ltThreshold), std::memory_order_relaxed);
-    g_app.configGen.fetch_add(1, std::memory_order_release);
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
 
-    if (persistToIni) {
-        SaveIniThresholds(g_app.iniPath, rtThreshold, ltThreshold);
+    char msgBuf[512] = {};
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(msgBuf, sizeof(msgBuf), fmt, args);
+    va_end(args);
+
+    char lineBuf[640] = {};
+    int len = std::snprintf(
+        lineBuf, sizeof(lineBuf),
+        "[%04u-%02u-%02u %02u:%02u:%02u.%03u] [%s] %s\r\n",
+        st.wYear, st.wMonth, st.wDay,
+        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        level, msgBuf
+    );
+    if (len <= 0) {
+        return;
+    }
+    if (static_cast<size_t>(len) >= sizeof(lineBuf)) {
+        len = static_cast<int>(sizeof(lineBuf) - 1);
+    }
+
+    std::lock_guard<std::mutex> lock(g_app.logMutex);
+
+    WIN32_FILE_ATTRIBUTE_DATA attr = {};
+    if (GetFileAttributesExW(g_app.logPath.c_str(), GetFileExInfoStandard, &attr)) {
+        ULARGE_INTEGER sz = {};
+        sz.LowPart = attr.nFileSizeLow;
+        sz.HighPart = attr.nFileSizeHigh;
+        if (sz.QuadPart >= kMaxLogFileBytes) {
+            MoveFileExW(g_app.logPath.c_str(), g_app.logOldPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+
+    HANDLE hFile = CreateFileW(
+        g_app.logPath.c_str(),
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr
+    );
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(hFile, lineBuf, static_cast<DWORD>(len), &written, nullptr);
+        CloseHandle(hFile);
     }
 }
 
-double GetRtThreshold() {
-    std::lock_guard<std::mutex> lock(g_app.configMutex);
-    return g_app.rtThreshold;
+bool TryAcquireLogCooldown(std::atomic<ULONGLONG>& lastTick, ULONGLONG now, ULONGLONG cooldownMs) {
+    ULONGLONG prev = lastTick.load(std::memory_order_relaxed);
+    if (prev != 0 && now >= prev && (now - prev) < cooldownMs) {
+        return false;
+    }
+    return lastTick.compare_exchange_strong(prev, now, std::memory_order_relaxed);
 }
 
-double GetLtThreshold() {
-    std::lock_guard<std::mutex> lock(g_app.configMutex);
-    return g_app.ltThreshold;
+void LogRumbleStats(const char* tag) {
+    const auto& s = g_app.rumble.stats;
+    uint64_t recv = s.received.load(std::memory_order_relaxed);
+    uint64_t sent = s.sent.load(std::memory_order_relaxed);
+    uint64_t coal = s.coalesced.load(std::memory_order_relaxed);
+    uint64_t dedup = s.deduped.load(std::memory_order_relaxed);
+    uint64_t errs = s.errors.load(std::memory_order_relaxed);
+    uint64_t maxMs = s.maxCallMs.load(std::memory_order_relaxed);
+    if (recv == 0 && sent == 0 && errs == 0) {
+        return;
+    }
+    LogLine(
+        "INFO",
+        "Rumble stats (%s): received=%llu sent=%llu coalesced=%llu deduped=%llu errors=%llu max_call_ms=%llu",
+        tag,
+        static_cast<unsigned long long>(recv),
+        static_cast<unsigned long long>(sent),
+        static_cast<unsigned long long>(coal),
+        static_cast<unsigned long long>(dedup),
+        static_cast<unsigned long long>(errs),
+        static_cast<unsigned long long>(maxMs)
+    );
 }
 
 // -----------------------------------------------------------------------------
-// ViGEmBus Vibration Notification Callback (Runs on ViGEmClient background thread)
+// Config Accessors
+// -----------------------------------------------------------------------------
+void ApplyConfig(const AppConfig& newCfg) {
+    AppConfig cfg = newCfg;
+    cfg.rtThreshold = ClampAndRoundThreshold(cfg.rtThreshold);
+    cfg.ltThreshold = ClampAndRoundThreshold(cfg.ltThreshold);
+    cfg.pollIntervalMs = std::clamp(cfg.pollIntervalMs, kMinPollMs, kMaxPollMs);
+    cfg.rumbleMinIntervalMs = std::clamp(cfg.rumbleMinIntervalMs, kMinRumbleIntervalMs, kMaxRumbleIntervalMs);
+
+    {
+        std::lock_guard<std::mutex> lock(g_app.configMutex);
+        g_app.config = cfg;
+    }
+
+    g_app.rtCeiling.store(ThresholdToCeiling(cfg.rtThreshold), std::memory_order_relaxed);
+    g_app.ltCeiling.store(ThresholdToCeiling(cfg.ltThreshold), std::memory_order_relaxed);
+    g_app.pollIntervalMs.store(cfg.pollIntervalMs, std::memory_order_relaxed);
+    g_app.rumbleEnabled.store(cfg.rumbleEnabled, std::memory_order_relaxed);
+    g_app.rumbleMinIntervalMs.store(cfg.rumbleMinIntervalMs, std::memory_order_relaxed);
+    g_app.logEnabled.store(cfg.logEnabled, std::memory_order_relaxed);
+    g_app.configGen.fetch_add(1, std::memory_order_release);
+}
+
+AppConfig GetConfigSnapshot() {
+    std::lock_guard<std::mutex> lock(g_app.configMutex);
+    return g_app.config;
+}
+
+// -----------------------------------------------------------------------------
+// ViGEmBus Vibration Notification Callback (Non-blocking!)
 // -----------------------------------------------------------------------------
 VOID CALLBACK OnX360Notification(
     PVIGEM_CLIENT /*client*/,
@@ -373,22 +696,117 @@ VOID CALLBACK OnX360Notification(
     UCHAR /*ledNumber*/,
     LPVOID userData
 ) {
-    auto* app = static_cast<AppContext*>(userData);
-    if (!app || !app->xinput.setState) {
+    if (!g_app.rumbleEnabled.load(std::memory_order_relaxed)) {
         return;
     }
-    int slot = app->activePhysSlot.load(std::memory_order_acquire);
-    if (slot < 0 || slot > 3) {
-        return;
+    uintptr_t sessionId = reinterpret_cast<uintptr_t>(userData);
+    g_app.rumble.Enqueue(sessionId, largeMotor, smallMotor, false);
+}
+
+DWORD WINAPI RumbleThreadProc(LPVOID /*param*/) {
+    HANDLE handles[2] = {g_app.stopEvent, g_app.rumble.wakeEvent};
+    DWORD waitMs = INFINITE;
+
+    while (g_app.running.load(std::memory_order_acquire)) {
+        DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, waitMs);
+        if (waitRes == WAIT_OBJECT_0 || !g_app.running.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        int slot = -1;
+        uint16_t packed = 0;
+        bool shouldSend = false;
+        waitMs = INFINITE;
+
+        {
+            std::lock_guard<std::mutex> lock(g_app.rumble.mtx);
+            if (g_app.rumble.hasPending && g_app.rumble.activeSession != 0 && g_app.rumble.activeSlot >= 0) {
+                bool enabled = g_app.rumbleEnabled.load(std::memory_order_relaxed);
+                bool isStop = (g_app.rumble.pendingPacked == 0);
+                if (!enabled && !isStop) {
+                    g_app.rumble.hasPending = false;
+                } else {
+                    ULONGLONG now = GetTickCount64();
+                    ULONGLONG elapsed = (g_app.rumble.lastSendTick == 0 || now < g_app.rumble.lastSendTick)
+                                            ? 100000ULL
+                                            : (now - g_app.rumble.lastSendTick);
+                    DWORD minInterval = static_cast<DWORD>(
+                        std::max(0, g_app.rumbleMinIntervalMs.load(std::memory_order_relaxed)));
+                    DWORD requiredInterval = isStop ? std::min(minInterval, kStopRumbleMaxDelayMs) : minInterval;
+
+                    if (elapsed < requiredInterval) {
+                        waitMs = static_cast<DWORD>(requiredInterval - elapsed);
+                    } else {
+                        slot = g_app.rumble.activeSlot;
+                        packed = g_app.rumble.pendingPacked;
+                        g_app.rumble.hasPending = false;
+                        g_app.rumble.lastSentPacked = packed;
+                        g_app.rumble.hasLastSent = true;
+                        g_app.rumble.lastSendTick = now;
+                        shouldSend = true;
+                    }
+                }
+            }
+        }
+
+        if (shouldSend && g_app.xinput.setState && slot >= 0 && slot <= 3) {
+            UCHAR largeMotor = static_cast<UCHAR>((packed >> 8) & 0xFFu);
+            UCHAR smallMotor = static_cast<UCHAR>(packed & 0xFFu);
+            XInputVibration vib = {};
+            vib.wLeftMotorSpeed = static_cast<WORD>(static_cast<unsigned int>(largeMotor) * 257u);
+            vib.wRightMotorSpeed = static_cast<WORD>(static_cast<unsigned int>(smallMotor) * 257u);
+
+            ULONGLONG t0 = GetTickCount64();
+            DWORD err = g_app.xinput.setState(static_cast<DWORD>(slot), &vib);
+            ULONGLONG dt = GetTickCount64() - t0;
+
+            g_app.rumble.stats.sent.fetch_add(1, std::memory_order_relaxed);
+            g_app.rumble.stats.RecordMaxMs(dt);
+
+            if (err != ERROR_SUCCESS) {
+                g_app.rumble.stats.errors.fetch_add(1, std::memory_order_relaxed);
+                if (TryAcquireLogCooldown(g_app.lastSlowSetLogTick, t0 + dt, kSlowLogCooldownMs)) {
+                    LogLine(
+                        "WARN",
+                        "XInputSetState(slot=%d, L=%u, R=%u) failed err=%lu (dt=%llums)",
+                        slot, static_cast<unsigned>(largeMotor), static_cast<unsigned>(smallMotor),
+                        static_cast<unsigned long>(err), static_cast<unsigned long long>(dt)
+                    );
+                }
+            } else if (dt >= kSlowCallThresholdMs) {
+                if (TryAcquireLogCooldown(g_app.lastSlowSetLogTick, t0 + dt, kSlowLogCooldownMs)) {
+                    LogLine(
+                        "WARN",
+                        "Slow XInputSetState(slot=%d, L=%u, R=%u): %llums",
+                        slot, static_cast<unsigned>(largeMotor), static_cast<unsigned>(smallMotor),
+                        static_cast<unsigned long long>(dt)
+                    );
+                }
+            }
+        }
     }
-    XInputVibration vib = {};
-    vib.wLeftMotorSpeed = static_cast<WORD>(static_cast<unsigned int>(largeMotor) * 257u);
-    vib.wRightMotorSpeed = static_cast<WORD>(static_cast<unsigned int>(smallMotor) * 257u);
-    app->xinput.setState(static_cast<DWORD>(slot), &vib);
+
+    // On exit, flush a single final (0, 0) stop command if requested and not already zeroed.
+    int finalStopSlot = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_app.rumble.mtx);
+        if (g_app.rumble.pendingShutdownStopSlot >= 0 &&
+            (!g_app.rumble.hasLastSent || g_app.rumble.lastSentPacked != 0)) {
+            finalStopSlot = g_app.rumble.pendingShutdownStopSlot;
+            g_app.rumble.lastSentPacked = 0;
+            g_app.rumble.hasLastSent = true;
+        }
+    }
+    if (finalStopSlot >= 0 && finalStopSlot <= 3 && g_app.xinput.setState) {
+        XInputVibration zeroVib = {0, 0};
+        g_app.xinput.setState(static_cast<DWORD>(finalStopSlot), &zeroVib);
+    }
+
+    return 0;
 }
 
 // -----------------------------------------------------------------------------
-// Worker Thread: Slot Lock -> Virtual X360 Attach -> 1000Hz Remap -> Safe Detach
+// Worker Thread: Slot Lock -> Virtual X360 Attach -> Polling -> Safe Recovery
 // -----------------------------------------------------------------------------
 void NotifyTrayStateChanged() {
     if (g_app.hwnd) {
@@ -396,10 +814,11 @@ void NotifyTrayStateChanged() {
     }
 }
 
-void SetWorkerStatus(WorkerState state, int slot) {
+void SetWorkerStatus(WorkerState state, int physSlot, int virtSlot) {
     WorkerState prevState = g_app.workerState.exchange(state, std::memory_order_relaxed);
-    int prevSlot = g_app.displayPhysSlot.exchange(slot, std::memory_order_relaxed);
-    if (prevState != state || prevSlot != slot) {
+    int prevPhys = g_app.displayPhysSlot.exchange(physSlot, std::memory_order_relaxed);
+    int prevVirt = g_app.displayVirtSlot.exchange(virtSlot, std::memory_order_relaxed);
+    if (prevState != state || prevPhys != physSlot || prevVirt != virtSlot) {
         NotifyTrayStateChanged();
     }
 }
@@ -417,10 +836,13 @@ void WorkerLoop() {
     PVIGEM_TARGET target = nullptr;
     bool busConnected = false;
 
-    auto releaseBus = [&]() {
+    auto releaseBus = [&](bool waitBeforeFreeTarget) {
         if (busConnected && client) {
             vigem_disconnect(client);
             busConnected = false;
+        }
+        if (waitBeforeFreeTarget && target) {
+            SleepInterruptible(300);
         }
         if (target) {
             vigem_target_free(target);
@@ -432,13 +854,19 @@ void WorkerLoop() {
         }
     };
 
+    bool loggedBusUnavailable = false;
+
     while (g_app.running.load(std::memory_order_acquire)) {
         // 1. Ensure connection to ViGEmBus driver (without attaching any virtual gamepad yet)
         if (!busConnected) {
             if (!client) {
                 client = vigem_alloc();
                 if (!client) {
-                    SetWorkerStatus(WorkerState::BusUnavailable, -1);
+                    SetWorkerStatus(WorkerState::BusUnavailable, -1, -1);
+                    if (!loggedBusUnavailable) {
+                        LogLine("ERROR", "vigem_alloc() returned nullptr");
+                        loggedBusUnavailable = true;
+                    }
                     if (!SleepInterruptible(1000)) {
                         break;
                     }
@@ -447,15 +875,24 @@ void WorkerLoop() {
             }
             VIGEM_ERROR connErr = vigem_connect(client);
             if (!VIGEM_SUCCESS(connErr)) {
-                SetWorkerStatus(WorkerState::BusUnavailable, -1);
+                SetWorkerStatus(WorkerState::BusUnavailable, -1, -1);
+                if (!loggedBusUnavailable) {
+                    LogLine("WARN", "vigem_connect() failed: 0x%08X", static_cast<unsigned>(connErr));
+                    loggedBusUnavailable = true;
+                }
                 if (!SleepInterruptible(1000)) {
                     break;
                 }
                 continue;
             }
             busConnected = true;
-            SetWorkerStatus(WorkerState::WaitingController, -1);
+            loggedBusUnavailable = false;
+            LogLine("INFO", "Connected to ViGEmBus driver");
+            SetWorkerStatus(WorkerState::WaitingController, -1, -1);
         }
+
+        // Clear any stale manual-reset request while idle
+        ResetEvent(g_app.resetEvent);
 
         // 2. Poll XInput slots 0..3 every 1000ms while no virtual controller exists
         int physSlot = -1;
@@ -468,7 +905,7 @@ void WorkerLoop() {
         }
 
         if (physSlot < 0) {
-            SetWorkerStatus(WorkerState::WaitingController, -1);
+            SetWorkerStatus(WorkerState::WaitingController, -1, -1);
             if (!SleepInterruptible(1000)) {
                 break;
             }
@@ -479,6 +916,7 @@ void WorkerLoop() {
         if (!target) {
             target = vigem_target_x360_alloc();
             if (!target) {
+                LogLine("ERROR", "vigem_target_x360_alloc() returned nullptr");
                 if (!SleepInterruptible(1000)) {
                     break;
                 }
@@ -488,20 +926,46 @@ void WorkerLoop() {
 
         VIGEM_ERROR addErr = vigem_target_add(client, target);
         if (!VIGEM_SUCCESS(addErr)) {
-            releaseBus();
-            SetWorkerStatus(WorkerState::BusUnavailable, -1);
+            LogLine("ERROR", "vigem_target_add() failed for phys_slot=%d: 0x%08X",
+                    physSlot, static_cast<unsigned>(addErr));
+            releaseBus(false);
+            SetWorkerStatus(WorkerState::BusUnavailable, -1, -1);
             if (!SleepInterruptible(1000)) {
                 break;
             }
             continue;
         }
 
-        g_app.activePhysSlot.store(physSlot, std::memory_order_release);
-        vigem_target_x360_register_notification(client, target, OnX360Notification, &g_app);
-        SetWorkerStatus(WorkerState::Connected, physSlot);
+        int virtSlot = -1;
+        ULONG rawVirtIdx = 0;
+        if (VIGEM_SUCCESS(vigem_target_x360_get_user_index(client, target, &rawVirtIdx))) {
+            virtSlot = static_cast<int>(rawVirtIdx);
+        }
 
-        // Submit initial state immediately
-        auto submitState = [&](const XInputGamepad& gp) {
+        uintptr_t sessionId = g_app.nextSessionId.fetch_add(1, std::memory_order_relaxed);
+        if (sessionId == 0) {
+            sessionId = g_app.nextSessionId.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        g_app.rumble.BeginSession(sessionId, physSlot);
+        VIGEM_ERROR regErr = vigem_target_x360_register_notification(
+            client, target, OnX360Notification, reinterpret_cast<LPVOID>(sessionId));
+        if (!VIGEM_SUCCESS(regErr)) {
+            LogLine("WARN", "vigem_target_x360_register_notification() failed: 0x%08X",
+                    static_cast<unsigned>(regErr));
+        }
+
+        LogLine("INFO", "Session #%llu started: phys_slot=%d virt_slot=%d serial=%lu poll=%dms rumble=%d(%dms)",
+                static_cast<unsigned long long>(sessionId),
+                physSlot, virtSlot,
+                static_cast<unsigned long>(vigem_target_get_index(target)),
+                g_app.pollIntervalMs.load(std::memory_order_relaxed),
+                g_app.rumbleEnabled.load(std::memory_order_relaxed) ? 1 : 0,
+                g_app.rumbleMinIntervalMs.load(std::memory_order_relaxed));
+
+        SetWorkerStatus(WorkerState::Connected, physSlot, virtSlot);
+
+        auto submitState = [&](const XInputGamepad& gp) -> VIGEM_ERROR {
             XUSB_REPORT report = {};
             report.wButtons = gp.wButtons;
             report.bLeftTrigger = ScaleTrigger(
@@ -512,58 +976,158 @@ void WorkerLoop() {
             report.sThumbLY = gp.sThumbLY;
             report.sThumbRX = gp.sThumbRX;
             report.sThumbRY = gp.sThumbRY;
-            vigem_target_x360_update(client, target, report);
+
+            ULONGLONG t0 = GetTickCount64();
+            VIGEM_ERROR err = vigem_target_x360_update(client, target, report);
+            ULONGLONG dt = GetTickCount64() - t0;
+            if (dt >= kSlowCallThresholdMs &&
+                TryAcquireLogCooldown(g_app.lastSlowUpdLogTick, t0 + dt, kSlowLogCooldownMs)) {
+                LogLine("WARN", "Slow vigem_target_x360_update(): %llums (err=0x%08X)",
+                        static_cast<unsigned long long>(dt), static_cast<unsigned>(err));
+            }
+            return err;
         };
 
         uint64_t lastCfgGen = g_app.configGen.load(std::memory_order_acquire);
         DWORD lastPacket = state.dwPacketNumber;
-        submitState(state.Gamepad);
+        VIGEM_ERROR initUpdErr = submitState(state.Gamepad);
 
-        // 4. High-precision 1000Hz polling during active physical connection
+        bool disconnectedAbnormally = false;
+        bool busError = !VIGEM_SUCCESS(initUpdErr);
+        bool manualReset = false;
+        const char* endReason = busError ? "initial_update_failed" : "shutdown";
+
+        if (busError) {
+            LogLine("ERROR", "Initial vigem_target_x360_update() failed: 0x%08X",
+                    static_cast<unsigned>(initUpdErr));
+        }
+
+        // 4. Polling loop during active physical connection
         MMRESULT timerRes = timeBeginPeriod(1);
+        HANDLE waitHandles[2] = {g_app.stopEvent, g_app.resetEvent};
+        ULONGLONG lastStatsTick = GetTickCount64();
+        int virtIdxRetries = 0;
 
-        while (g_app.running.load(std::memory_order_acquire)) {
-            if (WaitForSingleObject(g_app.stopEvent, 1) == WAIT_OBJECT_0) {
+        while (!busError && g_app.running.load(std::memory_order_acquire)) {
+            DWORD pollMs = static_cast<DWORD>(
+                std::clamp(g_app.pollIntervalMs.load(std::memory_order_relaxed), kMinPollMs, kMaxPollMs));
+            DWORD waitRes = WaitForMultipleObjects(2, waitHandles, FALSE, pollMs);
+            if (waitRes == WAIT_OBJECT_0 || !g_app.running.load(std::memory_order_acquire)) {
+                endReason = "shutdown";
                 break;
             }
-            if (!g_app.running.load(std::memory_order_acquire)) {
+            if (waitRes == WAIT_OBJECT_0 + 1) {
+                ResetEvent(g_app.resetEvent);
+                manualReset = true;
+                endReason = "manual_reset";
                 break;
             }
 
+            // Retry querying virtual user index briefly if Windows was still assigning it
+            if (virtSlot < 0 && virtIdxRetries < 10) {
+                ++virtIdxRetries;
+                ULONG idx = 0;
+                if (VIGEM_SUCCESS(vigem_target_x360_get_user_index(client, target, &idx))) {
+                    virtSlot = static_cast<int>(idx);
+                    LogLine("INFO", "Virtual Xbox 360 assigned to slot #%d", virtSlot);
+                    SetWorkerStatus(WorkerState::Connected, physSlot, virtSlot);
+                }
+            }
+
+            ULONGLONG t0 = GetTickCount64();
             DWORD getRes = g_app.xinput.getState(static_cast<DWORD>(physSlot), &state);
+            ULONGLONG dt = GetTickCount64() - t0;
+            if (dt >= kSlowCallThresholdMs &&
+                TryAcquireLogCooldown(g_app.lastSlowGetLogTick, t0 + dt, kSlowLogCooldownMs)) {
+                LogLine("WARN", "Slow XInputGetState(slot=%d): %llums (res=%lu)",
+                        physSlot, static_cast<unsigned long long>(dt),
+                        static_cast<unsigned long>(getRes));
+            }
+
             if (getRes != ERROR_SUCCESS) {
+                LogLine("WARN", "Physical controller disconnected: slot=%d err=%lu",
+                        physSlot, static_cast<unsigned long>(getRes));
+                disconnectedAbnormally = true;
+                endReason = "physical_disconnect";
                 break;
             }
 
             uint64_t cfgGen = g_app.configGen.load(std::memory_order_acquire);
             if (state.dwPacketNumber != lastPacket || cfgGen != lastCfgGen) {
-                submitState(state.Gamepad);
+                VIGEM_ERROR updErr = submitState(state.Gamepad);
+                if (!VIGEM_SUCCESS(updErr)) {
+                    LogLine("ERROR", "vigem_target_x360_update() failed: 0x%08X",
+                            static_cast<unsigned>(updErr));
+                    busError = true;
+                    endReason = "vigem_update_failed";
+                    break;
+                }
                 lastPacket = state.dwPacketNumber;
                 lastCfgGen = cfgGen;
             }
+
+            ULONGLONG now = t0 + dt;
+            if (now >= lastStatsTick && (now - lastStatsTick) >= kRumbleStatsIntervalMs) {
+                LogRumbleStats("periodic");
+                lastStatsTick = now;
+            }
         }
 
-        // 5. Disconnect or shutdown: restore timer, stop rumble, detach virtual controller
-        g_app.activePhysSlot.store(-1, std::memory_order_release);
-
+        // 5. Disconnect, reset, or shutdown: restore timer, safely stop rumble, detach virtual controller
         if (timerRes == TIMERR_NOERROR) {
             timeEndPeriod(1);
         }
 
-        XInputVibration zeroVib = {0, 0};
-        g_app.xinput.setState(static_cast<DWORD>(physSlot), &zeroVib);
+        // Only send stop-rumble when the controller did NOT disconnect abnormally,
+        // and send it via the async rumble thread so a wedged Bluetooth stack cannot block cleanup.
+        if (!disconnectedAbnormally) {
+            g_app.rumble.RequestFinalStop(true);
+            SleepInterruptible(30);
+        }
+        LogRumbleStats("session_end");
+        g_app.rumble.EndSession();
 
         vigem_target_x360_unregister_notification(target);
-        vigem_target_remove(client, target);
-        SetWorkerStatus(WorkerState::WaitingController, -1);
+        VIGEM_ERROR remErr = vigem_target_remove(client, target);
+        LogLine("INFO", "Session #%llu ended (reason=%s, remove_err=0x%08X)",
+                static_cast<unsigned long long>(sessionId), endReason,
+                static_cast<unsigned>(remErr));
 
-        // Wait 1000ms before re-scanning so Windows PnP fully removes the virtual slot
+        // Rebuild ViGEmBus client & target cleanly on bus error or manual reset
+        if (busError || manualReset || !VIGEM_SUCCESS(remErr)) {
+            releaseBus(g_app.running.load(std::memory_order_acquire));
+        }
+
+        SetWorkerStatus(WorkerState::WaitingController, -1, -1);
+
+        if (!g_app.running.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        // Wait at least 1000ms, and if we know the virtual slot, confirm Windows PnP removed it
+        // before scanning 0..3 again (prevents locking onto our own dying virtual controller).
+        ULONGLONG waitStart = GetTickCount64();
         if (!SleepInterruptible(1000)) {
             break;
         }
+        if (virtSlot >= 0 && virtSlot <= 3 && virtSlot != physSlot) {
+            XInputState probe = {};
+            while (g_app.running.load(std::memory_order_acquire) &&
+                   g_app.xinput.getState(static_cast<DWORD>(virtSlot), &probe) == ERROR_SUCCESS) {
+                ULONGLONG waited = GetTickCount64() - waitStart;
+                if (waited >= 1000ULL + kVirtSlotWaitMaxMs) {
+                    LogLine("WARN", "Virtual slot #%d still occupied after %llums; resuming scan",
+                            virtSlot, static_cast<unsigned long long>(waited));
+                    break;
+                }
+                if (!SleepInterruptible(200)) {
+                    break;
+                }
+            }
+        }
     }
 
-    releaseBus();
+    releaseBus(false);
 }
 
 // -----------------------------------------------------------------------------
@@ -574,29 +1138,30 @@ void UpdateTrayTooltip() {
         return;
     }
 
-    double rt = GetRtThreshold();
+    AppConfig cfg = GetConfigSnapshot();
     int rtCeil = g_app.rtCeiling.load(std::memory_order_relaxed);
     WorkerState state = g_app.workerState.load(std::memory_order_relaxed);
-    int slot = g_app.displayPhysSlot.load(std::memory_order_relaxed);
+    int physSlot = g_app.displayPhysSlot.load(std::memory_order_relaxed);
+    const wchar_t* rumbleSuffix = cfg.rumbleEnabled ? L"" : L" | 震动关";
 
     wchar_t tip[128] = {};
-    if (state == WorkerState::Connected && slot >= 0) {
+    if (state == WorkerState::Connected && physSlot >= 0) {
         std::swprintf(
             tip, ARRAYSIZE(tip),
-            L"RT Fixer: 槽位 #%d | RT=%.2f (%d->255)",
-            slot, rt, rtCeil
+            L"RT Fixer: 槽位 #%d | RT=%.2f (%d->255)%s",
+            physSlot, cfg.rtThreshold, rtCeil, rumbleSuffix
         );
     } else if (state == WorkerState::BusUnavailable) {
         std::swprintf(
             tip, ARRAYSIZE(tip),
-            L"RT Fixer: 未检测到 ViGEmBus | RT=%.2f (%d->255)",
-            rt, rtCeil
+            L"RT Fixer: 未检测到 ViGEmBus | RT=%.2f (%d->255)%s",
+            cfg.rtThreshold, rtCeil, rumbleSuffix
         );
     } else {
         std::swprintf(
             tip, ARRAYSIZE(tip),
-            L"RT Fixer: 等待手柄连接 | RT=%.2f (%d->255)",
-            rt, rtCeil
+            L"RT Fixer: 等待手柄连接 | RT=%.2f (%d->255)%s",
+            cfg.rtThreshold, rtCeil, rumbleSuffix
         );
     }
 
@@ -635,29 +1200,38 @@ void ShowTrayMenu(HWND hwnd) {
         return;
     }
 
-    double rt = GetRtThreshold();
-    int rtCenti = static_cast<int>(std::lround(rt * 100.0));
+    AppConfig cfg = GetConfigSnapshot();
+    int rtCenti = static_cast<int>(std::lround(cfg.rtThreshold * 100.0));
     WorkerState state = g_app.workerState.load(std::memory_order_relaxed);
-    int slot = g_app.displayPhysSlot.load(std::memory_order_relaxed);
+    int physSlot = g_app.displayPhysSlot.load(std::memory_order_relaxed);
+    int virtSlot = g_app.displayVirtSlot.load(std::memory_order_relaxed);
 
-    wchar_t statusText[128] = {};
-    if (state == WorkerState::Connected && slot >= 0) {
-        std::swprintf(
-            statusText, ARRAYSIZE(statusText),
-            L"状态: 已接管槽位 #%d | 当前 RT 阈值: %.2f",
-            slot, rt
-        );
+    wchar_t statusText[160] = {};
+    if (state == WorkerState::Connected && physSlot >= 0) {
+        if (virtSlot >= 0) {
+            std::swprintf(
+                statusText, ARRAYSIZE(statusText),
+                L"状态: 已接管槽位 #%d (虚拟 #%d) | RT 阈值: %.2f",
+                physSlot, virtSlot, cfg.rtThreshold
+            );
+        } else {
+            std::swprintf(
+                statusText, ARRAYSIZE(statusText),
+                L"状态: 已接管槽位 #%d | 当前 RT 阈值: %.2f",
+                physSlot, cfg.rtThreshold
+            );
+        }
     } else if (state == WorkerState::BusUnavailable) {
         std::swprintf(
             statusText, ARRAYSIZE(statusText),
             L"状态: 未检测到 ViGEmBus 驱动 | 当前 RT 阈值: %.2f",
-            rt
+            cfg.rtThreshold
         );
     } else {
         std::swprintf(
             statusText, ARRAYSIZE(statusText),
             L"状态: 等待手柄连接 | 当前 RT 阈值: %.2f",
-            rt
+            cfg.rtThreshold
         );
     }
 
@@ -677,7 +1251,23 @@ void ShowTrayMenu(HWND hwnd) {
         AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hSubMenu), L"RT 满行程阈值");
     }
 
+    wchar_t rumbleLabel[96] = {};
+    if (cfg.rumbleMinIntervalMs > 0) {
+        std::swprintf(rumbleLabel, ARRAYSIZE(rumbleLabel), L"震动透传 (已节流 %dms)", cfg.rumbleMinIntervalMs);
+    } else {
+        std::swprintf(rumbleLabel, ARRAYSIZE(rumbleLabel), L"震动透传 (未节流)");
+    }
+    AppendMenuW(
+        hMenu,
+        MF_STRING | (cfg.rumbleEnabled ? MF_CHECKED : MF_UNCHECKED),
+        IDM_TOGGLE_RUMBLE,
+        rumbleLabel
+    );
+    AppendMenuW(hMenu, MF_STRING, IDM_RESET_CONN, L"手动重置连接");
+
+    AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_EDIT_INI, L"编辑配置文件 (rt_fixer.ini)");
+    AppendMenuW(hMenu, MF_STRING, IDM_VIEW_LOG, L"查看诊断日志 (rt_fixer.log)");
     AppendMenuW(hMenu, MF_STRING, IDM_RELOAD_INI, L"重新加载配置文件");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, IDM_EXIT, L"退出 (Exit)");
@@ -691,61 +1281,117 @@ void ShowTrayMenu(HWND hwnd) {
     DestroyMenu(hMenu);
 }
 
-void ShutdownCleanly() {
+void ShutdownCleanly(const char* reason) {
     if (g_app.shutdownDone) {
         return;
     }
     g_app.shutdownDone = true;
 
+    LogLine("INFO", "Shutting down (reason=%s)", reason);
+    g_app.rumble.RequestFinalStop(true);
     g_app.running.store(false, std::memory_order_release);
     if (g_app.stopEvent) {
         SetEvent(g_app.stopEvent);
     }
+    if (g_app.rumble.wakeEvent) {
+        SetEvent(g_app.rumble.wakeEvent);
+    }
     if (g_app.workerThread.joinable()) {
         g_app.workerThread.join();
+    }
+    if (g_app.rumbleThreadHandle) {
+        DWORD waitRes = WaitForSingleObject(g_app.rumbleThreadHandle, kShutdownRumbleWaitMs);
+        if (waitRes == WAIT_TIMEOUT) {
+            g_app.rumbleThreadTimedOut = true;
+            LogLine("WARN", "Rumble thread did not exit within %lums (likely blocked in XInputSetState)",
+                    static_cast<unsigned long>(kShutdownRumbleWaitMs));
+        }
+        CloseHandle(g_app.rumbleThreadHandle);
+        g_app.rumbleThreadHandle = nullptr;
     }
     RemoveTrayIcon();
 }
 
 void HandleMenuCommand(HWND hwnd, UINT cmdId) {
     if (cmdId >= IDM_PRESET_BASE && cmdId < IDM_PRESET_BASE + ARRAYSIZE(kRtPresets)) {
-        size_t idx = cmdId - IDM_PRESET_BASE;
-        ApplyThresholds(kRtPresets[idx].value, GetLtThreshold(), true);
+        AppConfig cfg = GetConfigSnapshot();
+        cfg.rtThreshold = kRtPresets[cmdId - IDM_PRESET_BASE].value;
+        ApplyConfig(cfg);
+        SaveIniThresholds(g_app.iniPath, cfg);
+        LogLine("INFO", "RT threshold updated via menu: %.2f (ceiling=%d)",
+                cfg.rtThreshold, ThresholdToCeiling(cfg.rtThreshold));
         UpdateTrayTooltip();
         return;
     }
 
     switch (cmdId) {
-        case IDM_NUDGE_PLUS: {
-            double nextRt = ClampAndRoundThreshold(GetRtThreshold() + 0.01);
-            ApplyThresholds(nextRt, GetLtThreshold(), true);
+        case IDM_NUDGE_PLUS:
+        case IDM_NUDGE_MINUS: {
+            AppConfig cfg = GetConfigSnapshot();
+            double delta = (cmdId == IDM_NUDGE_PLUS) ? 0.01 : -0.01;
+            cfg.rtThreshold = ClampAndRoundThreshold(cfg.rtThreshold + delta);
+            ApplyConfig(cfg);
+            SaveIniThresholds(g_app.iniPath, cfg);
+            LogLine("INFO", "RT threshold nudged via menu: %.2f (ceiling=%d)",
+                    cfg.rtThreshold, ThresholdToCeiling(cfg.rtThreshold));
             UpdateTrayTooltip();
             break;
         }
-        case IDM_NUDGE_MINUS: {
-            double nextRt = ClampAndRoundThreshold(GetRtThreshold() - 0.01);
-            ApplyThresholds(nextRt, GetLtThreshold(), true);
+        case IDM_TOGGLE_RUMBLE: {
+            AppConfig cfg = GetConfigSnapshot();
+            cfg.rumbleEnabled = !cfg.rumbleEnabled;
+            ApplyConfig(cfg);
+            SaveIniRumbleEnabled(g_app.iniPath, cfg);
+            if (!cfg.rumbleEnabled) {
+                g_app.rumble.Enqueue(0, 0, 0, true);
+            }
+            LogLine("INFO", "Rumble forwarding toggled via menu: %s",
+                    cfg.rumbleEnabled ? "ON" : "OFF");
             UpdateTrayTooltip();
+            break;
+        }
+        case IDM_RESET_CONN: {
+            LogLine("INFO", "Manual connection reset requested");
+            if (g_app.resetEvent) {
+                SetEvent(g_app.resetEvent);
+            }
             break;
         }
         case IDM_EDIT_INI: {
             if (!FileExists(g_app.iniPath)) {
-                WriteDefaultIniFile(g_app.iniPath, GetRtThreshold(), GetLtThreshold());
+                WriteDefaultIniFile(g_app.iniPath, GetConfigSnapshot());
             }
             std::wstring quotedPath = L"\"" + g_app.iniPath + L"\"";
             ShellExecuteW(nullptr, L"open", L"notepad.exe", quotedPath.c_str(), nullptr, SW_SHOWNORMAL);
             break;
         }
+        case IDM_VIEW_LOG: {
+            if (!FileExists(g_app.logPath)) {
+                LogLine("INFO", "Log viewer opened");
+            }
+            if (FileExists(g_app.logPath)) {
+                std::wstring quotedPath = L"\"" + g_app.logPath + L"\"";
+                ShellExecuteW(nullptr, L"open", L"notepad.exe", quotedPath.c_str(), nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        }
         case IDM_RELOAD_INI: {
-            double rt = kDefaultRtThreshold;
-            double lt = kDefaultLtThreshold;
-            LoadOrCreateIni(g_app.iniPath, rt, lt);
-            ApplyThresholds(rt, lt, false);
+            AppConfig prev = GetConfigSnapshot();
+            AppConfig cfg;
+            LoadOrCreateIni(g_app.iniPath, cfg);
+            ApplyConfig(cfg);
+            if (prev.rumbleEnabled && !cfg.rumbleEnabled) {
+                g_app.rumble.Enqueue(0, 0, 0, true);
+            }
+            LogLine("INFO", "Config reloaded: rt=%.2f lt=%.2f poll=%dms rumble=%d(%dms) log=%d",
+                    cfg.rtThreshold, cfg.ltThreshold, cfg.pollIntervalMs,
+                    cfg.rumbleEnabled ? 1 : 0, cfg.rumbleMinIntervalMs,
+                    cfg.logEnabled ? 1 : 0);
             UpdateTrayTooltip();
             break;
         }
         case IDM_EXIT: {
-            ShutdownCleanly();
+            ShutdownCleanly("menu_exit");
             DestroyWindow(hwnd);
             break;
         }
@@ -780,17 +1426,17 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
         case WM_ENDSESSION:
             if (wParam != FALSE) {
-                ShutdownCleanly();
+                ShutdownCleanly("wm_endsession");
             }
             return 0;
 
         case WM_CLOSE:
-            ShutdownCleanly();
+            ShutdownCleanly("wm_close");
             DestroyWindow(hwnd);
             return 0;
 
         case WM_DESTROY:
-            ShutdownCleanly();
+            ShutdownCleanly("wm_destroy");
             PostQuitMessage(0);
             return 0;
 
@@ -802,7 +1448,7 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 // -----------------------------------------------------------------------------
 // Command-Line Parsing (--rt <0.30-1.00> and --lt <0.30-1.00>)
 // -----------------------------------------------------------------------------
-bool ApplyCommandLineOverrides(double& rtThreshold, double& ltThreshold) {
+bool ApplyCommandLineOverrides(AppConfig& cfg) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) {
@@ -816,22 +1462,22 @@ bool ApplyCommandLineOverrides(double& rtThreshold, double& ltThreshold) {
 
         if (_wcsicmp(arg.c_str(), L"--rt") == 0 && i + 1 < argc) {
             if (ParseThresholdStrict(argv[++i], parsed)) {
-                rtThreshold = parsed;
+                cfg.rtThreshold = parsed;
                 modified = true;
             }
         } else if (_wcsnicmp(arg.c_str(), L"--rt=", 5) == 0) {
             if (ParseThresholdStrict(arg.c_str() + 5, parsed)) {
-                rtThreshold = parsed;
+                cfg.rtThreshold = parsed;
                 modified = true;
             }
         } else if (_wcsicmp(arg.c_str(), L"--lt") == 0 && i + 1 < argc) {
             if (ParseThresholdStrict(argv[++i], parsed)) {
-                ltThreshold = parsed;
+                cfg.ltThreshold = parsed;
                 modified = true;
             }
         } else if (_wcsnicmp(arg.c_str(), L"--lt=", 5) == 0) {
             if (ParseThresholdStrict(arg.c_str() + 5, parsed)) {
-                ltThreshold = parsed;
+                cfg.ltThreshold = parsed;
                 modified = true;
             }
         }
@@ -854,21 +1500,32 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         return 0;
     }
 
-    // 2. Dynamically load XInput (xinput1_4.dll -> xinput1_3.dll -> xinput9_1_0.dll)
+    // 2. Resolve paths next to rt_fixer.exe and load/create config
+    std::wstring exeDir = GetExeDirectory();
+    g_app.iniPath = exeDir + L"\\" + kIniFileName;
+    g_app.logPath = exeDir + L"\\" + kLogFileName;
+    g_app.logOldPath = exeDir + L"\\" + kLogOldFileName;
+
+    AppConfig cfg;
+    LoadOrCreateIni(g_app.iniPath, cfg);
+    bool cliOverrode = ApplyCommandLineOverrides(cfg);
+    ApplyConfig(cfg);
+    if (cliOverrode) {
+        SaveIniThresholds(g_app.iniPath, cfg);
+    }
+
+    // 3. Dynamically load XInput (xinput1_4.dll -> xinput1_3.dll -> xinput9_1_0.dll)
     if (!g_app.xinput.Load()) {
+        LogLine("ERROR", "Failed to load any XInput DLL (xinput1_4 / xinput1_3 / xinput9_1_0)");
         CloseHandle(hMutex);
         return 1;
     }
 
-    // 3. Resolve rt_fixer.ini path next to rt_fixer.exe and load/create config
-    g_app.iniPath = GetExeDirectory() + L"\\" + kIniFileName;
-
-    double rt = kDefaultRtThreshold;
-    double lt = kDefaultLtThreshold;
-    LoadOrCreateIni(g_app.iniPath, rt, lt);
-
-    bool cliOverrode = ApplyCommandLineOverrides(rt, lt);
-    ApplyThresholds(rt, lt, cliOverrode);
+    LogLine("INFO", "rt_fixer started (pid=%lu, xinput=%s, rt=%.2f, lt=%.2f, poll=%dms, rumble=%d, rumble_interval=%dms)",
+            static_cast<unsigned long>(GetCurrentProcessId()),
+            g_app.xinput.loadedDllName,
+            cfg.rtThreshold, cfg.ltThreshold, cfg.pollIntervalMs,
+            cfg.rumbleEnabled ? 1 : 0, cfg.rumbleMinIntervalMs);
 
     // 4. Create hidden top-level message window (supports WM_ENDSESSION and TaskbarCreated)
     g_app.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
@@ -879,6 +1536,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     wc.hInstance = hInstance;
     wc.lpszClassName = kWindowClassName;
     if (!RegisterClassExW(&wc)) {
+        LogLine("ERROR", "RegisterClassExW failed: err=%lu", static_cast<unsigned long>(GetLastError()));
         g_app.xinput.Unload();
         CloseHandle(hMutex);
         return 1;
@@ -897,6 +1555,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
         nullptr
     );
     if (!hwnd) {
+        LogLine("ERROR", "CreateWindowExW failed: err=%lu", static_cast<unsigned long>(GetLastError()));
         g_app.xinput.Unload();
         CloseHandle(hMutex);
         return 1;
@@ -904,15 +1563,26 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     g_app.hwnd = hwnd;
 
     g_app.stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!g_app.stopEvent) {
+    g_app.resetEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_app.rumble.wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_app.stopEvent || !g_app.resetEvent || !g_app.rumble.wakeEvent) {
+        LogLine("ERROR", "CreateEventW failed");
+        if (g_app.stopEvent) CloseHandle(g_app.stopEvent);
+        if (g_app.resetEvent) CloseHandle(g_app.resetEvent);
+        if (g_app.rumble.wakeEvent) CloseHandle(g_app.rumble.wakeEvent);
         DestroyWindow(hwnd);
         g_app.xinput.Unload();
         CloseHandle(hMutex);
         return 1;
     }
 
-    // 5. Register tray icon and launch background polling worker thread
+    // 5. Register tray icon and launch rumble + polling background threads
     RegisterTrayIcon(hwnd);
+    g_app.rumbleThreadHandle = CreateThread(nullptr, 0, RumbleThreadProc, nullptr, 0, nullptr);
+    if (!g_app.rumbleThreadHandle) {
+        LogLine("ERROR", "Failed to create rumble thread; rumble forwarding disabled");
+        g_app.rumbleEnabled.store(false, std::memory_order_relaxed);
+    }
     g_app.workerThread = std::thread(WorkerLoop);
 
     // 6. Standard Win32 message pump
@@ -923,10 +1593,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, PWSTR /*pC
     }
 
     // 7. Final cleanup
-    ShutdownCleanly();
+    ShutdownCleanly("message_loop_exit");
     CloseHandle(g_app.stopEvent);
+    CloseHandle(g_app.resetEvent);
+    CloseHandle(g_app.rumble.wakeEvent);
     g_app.stopEvent = nullptr;
-    g_app.xinput.Unload();
+    g_app.resetEvent = nullptr;
+    g_app.rumble.wakeEvent = nullptr;
+
+    // Avoid unloading XInput if a wedged rumble thread is still stuck inside XInputSetState.
+    if (!g_app.rumbleThreadTimedOut) {
+        g_app.xinput.Unload();
+    }
     CloseHandle(hMutex);
     return static_cast<int>(msg.wParam);
 }
