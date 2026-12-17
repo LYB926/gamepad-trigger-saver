@@ -6,6 +6,7 @@
 #endif
 
 #include <windows.h>
+#include <dbt.h>
 #include <mmsystem.h>
 #include <shellapi.h>
 
@@ -60,6 +61,9 @@ constexpr DWORD kStopRumbleMaxDelayMs = 10;
 
 constexpr ULONGLONG kSlowCallThresholdMs = 50;
 constexpr ULONGLONG kSlowLogCooldownMs = 2000;
+constexpr ULONGLONG kDeviceChangeLogCooldownMs = 2000;
+constexpr ULONGLONG kOtherSlotProbeIntervalMs = 50;
+constexpr ULONGLONG kSlotSwitchQuietMs = 200;
 constexpr ULONGLONG kRumbleStatsIntervalMs = 60000;
 constexpr ULONGLONG kMaxLogFileBytes = 1024ULL * 1024ULL;
 constexpr DWORD kShutdownRumbleWaitMs = 1500;
@@ -448,6 +452,19 @@ struct RumbleController {
         stats.Reset();
     }
 
+    void UpdateSlot(int newSlot) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (activeSession == 0) {
+            return;
+        }
+        activeSlot = newSlot;
+        hasLastSent = false;
+        lastSentPacked = 0;
+        if (wakeEvent) {
+            SetEvent(wakeEvent);
+        }
+    }
+
     void RequestFinalStop(bool onlyIfVibrating) {
         std::lock_guard<std::mutex> lock(mtx);
         if (activeSession == 0 || activeSlot < 0) {
@@ -542,10 +559,12 @@ struct AppContext {
     std::atomic<int> displayVirtSlot{-1};
     std::atomic<WorkerState> workerState{WorkerState::WaitingController};
 
-    // Slow-call log cooldowns (ms from GetTickCount64)
+    // Slow-call & device-change log cooldowns (ms from GetTickCount64)
     std::atomic<ULONGLONG> lastSlowGetLogTick{0};
     std::atomic<ULONGLONG> lastSlowSetLogTick{0};
     std::atomic<ULONGLONG> lastSlowUpdLogTick{0};
+    std::atomic<ULONGLONG> lastDeviceChangeLogTick{0};
+    std::atomic<bool> deviceChangePending{false};
 
     RumbleController rumble;
     HANDLE stopEvent = nullptr;
@@ -831,6 +850,41 @@ bool SleepInterruptible(DWORD ms) {
     return (waitRes == WAIT_TIMEOUT) && g_app.running.load(std::memory_order_acquire);
 }
 
+bool GamepadMatchesReport(const XInputGamepad& gp, const XUSB_REPORT& rep) {
+    return gp.wButtons == rep.wButtons &&
+           gp.bLeftTrigger == rep.bLeftTrigger &&
+           gp.bRightTrigger == rep.bRightTrigger &&
+           gp.sThumbLX == rep.sThumbLX &&
+           gp.sThumbLY == rep.sThumbLY &&
+           gp.sThumbRX == rep.sThumbRX &&
+           gp.sThumbRY == rep.sThumbRY;
+}
+
+void LogAllXInputSlots(const char* reason, int curPhysSlot) {
+    if (!g_app.logEnabled.load(std::memory_order_relaxed) || !g_app.xinput.getState) {
+        return;
+    }
+    char parts[4][64] = {};
+    for (int i = 0; i < 4; ++i) {
+        XInputState st = {};
+        DWORD res = g_app.xinput.getState(static_cast<DWORD>(i), &st);
+        if (res == ERROR_SUCCESS) {
+            std::snprintf(
+                parts[i], sizeof(parts[i]),
+                "[%d:ok pkt=%lu btn=0x%04X rt=%u]",
+                i,
+                static_cast<unsigned long>(st.dwPacketNumber),
+                static_cast<unsigned>(st.Gamepad.wButtons),
+                static_cast<unsigned>(st.Gamepad.bRightTrigger)
+            );
+        } else {
+            std::snprintf(parts[i], sizeof(parts[i]), "[%d:err=%lu]", i, static_cast<unsigned long>(res));
+        }
+    }
+    LogLine("INFO", "XInput slots (%s, phys=%d): %s %s %s %s",
+            reason, curPhysSlot, parts[0], parts[1], parts[2], parts[3]);
+}
+
 void WorkerLoop() {
     PVIGEM_CLIENT client = nullptr;
     PVIGEM_TARGET target = nullptr;
@@ -965,6 +1019,10 @@ void WorkerLoop() {
 
         SetWorkerStatus(WorkerState::Connected, physSlot, virtSlot);
 
+        XUSB_REPORT lastSubmittedReport = {};
+        bool hasSubmittedReport = false;
+        ULONGLONG lastSubmitTick = 0;
+
         auto submitState = [&](const XInputGamepad& gp) -> VIGEM_ERROR {
             XUSB_REPORT report = {};
             report.wButtons = gp.wButtons;
@@ -980,6 +1038,11 @@ void WorkerLoop() {
             ULONGLONG t0 = GetTickCount64();
             VIGEM_ERROR err = vigem_target_x360_update(client, target, report);
             ULONGLONG dt = GetTickCount64() - t0;
+            if (VIGEM_SUCCESS(err)) {
+                lastSubmittedReport = report;
+                hasSubmittedReport = true;
+                lastSubmitTick = t0 + dt;
+            }
             if (dt >= kSlowCallThresholdMs &&
                 TryAcquireLogCooldown(g_app.lastSlowUpdLogTick, t0 + dt, kSlowLogCooldownMs)) {
                 LogLine("WARN", "Slow vigem_target_x360_update(): %llums (err=0x%08X)",
@@ -990,7 +1053,13 @@ void WorkerLoop() {
 
         uint64_t lastCfgGen = g_app.configGen.load(std::memory_order_acquire);
         DWORD lastPacket = state.dwPacketNumber;
+        ULONGLONG lastPhysChangeTick = GetTickCount64();
         VIGEM_ERROR initUpdErr = submitState(state.Gamepad);
+
+        bool otherSlotValid[4] = {};
+        DWORD otherSlotPkt[4] = {};
+        ULONGLONG lastOtherProbeTick = GetTickCount64();
+        g_app.deviceChangePending.store(false, std::memory_order_relaxed);
 
         bool disconnectedAbnormally = false;
         bool busError = !VIGEM_SUCCESS(initUpdErr);
@@ -1018,6 +1087,7 @@ void WorkerLoop() {
             }
             if (waitRes == WAIT_OBJECT_0 + 1) {
                 ResetEvent(g_app.resetEvent);
+                LogAllXInputSlots("manual_reset", physSlot);
                 manualReset = true;
                 endReason = "manual_reset";
                 break;
@@ -1047,13 +1117,18 @@ void WorkerLoop() {
             if (getRes != ERROR_SUCCESS) {
                 LogLine("WARN", "Physical controller disconnected: slot=%d err=%lu",
                         physSlot, static_cast<unsigned long>(getRes));
+                LogAllXInputSlots("physical_disconnect", physSlot);
                 disconnectedAbnormally = true;
                 endReason = "physical_disconnect";
                 break;
             }
 
+            ULONGLONG now = t0 + dt;
             uint64_t cfgGen = g_app.configGen.load(std::memory_order_acquire);
             if (state.dwPacketNumber != lastPacket || cfgGen != lastCfgGen) {
+                if (state.dwPacketNumber != lastPacket) {
+                    lastPhysChangeTick = now;
+                }
                 VIGEM_ERROR updErr = submitState(state.Gamepad);
                 if (!VIGEM_SUCCESS(updErr)) {
                     LogLine("ERROR", "vigem_target_x360_update() failed: 0x%08X",
@@ -1066,7 +1141,66 @@ void WorkerLoop() {
                 lastCfgGen = cfgGen;
             }
 
-            ULONGLONG now = t0 + dt;
+            if (g_app.deviceChangePending.exchange(false, std::memory_order_acq_rel)) {
+                if (TryAcquireLogCooldown(g_app.lastDeviceChangeLogTick, now, kDeviceChangeLogCooldownMs)) {
+                    LogAllXInputSlots("device_change", physSlot);
+                }
+            }
+
+            // Detect XInput slot-shift (e.g. Bluetooth blip causes virtual X360 to slide into
+            // physSlot while the reconnected physical controller lands on another slot).
+            if (now >= lastOtherProbeTick && (now - lastOtherProbeTick) >= kOtherSlotProbeIntervalMs) {
+                lastOtherProbeTick = now;
+                bool quietEnough =
+                    (now >= lastSubmitTick && (now - lastSubmitTick) >= kSlotSwitchQuietMs) &&
+                    (now >= lastPhysChangeTick && (now - lastPhysChangeTick) >= kSlotSwitchQuietMs);
+
+                for (int j = 0; j < 4; ++j) {
+                    if (j == physSlot) {
+                        continue;
+                    }
+                    XInputState other = {};
+                    if (g_app.xinput.getState(static_cast<DWORD>(j), &other) != ERROR_SUCCESS) {
+                        otherSlotValid[j] = false;
+                        continue;
+                    }
+                    if (!otherSlotValid[j]) {
+                        otherSlotValid[j] = true;
+                        otherSlotPkt[j] = other.dwPacketNumber;
+                        continue;
+                    }
+                    if (other.dwPacketNumber != otherSlotPkt[j]) {
+                        otherSlotPkt[j] = other.dwPacketNumber;
+                        if (quietEnough &&
+                            (!hasSubmittedReport || !GamepadMatchesReport(other.Gamepad, lastSubmittedReport))) {
+                            LogAllXInputSlots("before_auto_switch", physSlot);
+                            int oldSlot = physSlot;
+                            LogLine("WARN",
+                                    "Auto slot-shift recovery: phys_slot #%d -> #%d (idle=%llums, new_pkt=%lu)",
+                                    oldSlot, j,
+                                    static_cast<unsigned long long>(now - lastPhysChangeTick),
+                                    static_cast<unsigned long>(other.dwPacketNumber));
+                            physSlot = j;
+                            lastPacket = other.dwPacketNumber;
+                            lastPhysChangeTick = now;
+                            otherSlotValid[oldSlot] = false;
+                            otherSlotValid[j] = false;
+                            g_app.rumble.UpdateSlot(physSlot);
+                            SetWorkerStatus(WorkerState::Connected, physSlot, virtSlot);
+
+                            VIGEM_ERROR updErr = submitState(other.Gamepad);
+                            if (!VIGEM_SUCCESS(updErr)) {
+                                LogLine("ERROR", "vigem_target_x360_update() after slot switch failed: 0x%08X",
+                                        static_cast<unsigned>(updErr));
+                                busError = true;
+                                endReason = "vigem_update_failed";
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
             if (now >= lastStatsTick && (now - lastStatsTick) >= kRumbleStatsIntervalMs) {
                 LogRumbleStats("periodic");
                 lastStatsTick = now;
@@ -1416,6 +1550,14 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_APP_STATE_CHANGED:
             UpdateTrayTooltip();
             return 0;
+
+        case WM_DEVICECHANGE:
+            if (wParam == DBT_DEVNODES_CHANGED ||
+                wParam == DBT_DEVICEARRIVAL ||
+                wParam == DBT_DEVICEREMOVECOMPLETE) {
+                g_app.deviceChangePending.store(true, std::memory_order_release);
+            }
+            return TRUE;
 
         case WM_COMMAND:
             HandleMenuCommand(hwnd, LOWORD(wParam));
