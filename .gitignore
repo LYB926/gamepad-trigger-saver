@@ -1,0 +1,13 @@
+# Local MinGW-w64 toolchain (do not track or scan)
+/mingw64/
+
+# Build outputs
+*.exe
+*.o
+*.obj
+*.pdb
+
+# Runtime config & logs
+rt_fixer.ini
+rt_fixer.log
+rt_fixer.log.old
